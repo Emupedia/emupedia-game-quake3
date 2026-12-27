@@ -3155,6 +3155,8 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
 
           if (FS.isDir(stat.mode)) {
             check.push.apply(check, FS.readdir(path).filter(isRealDir).map(toAbsolute(path)));
+          } else if (SYSC.packages && /\.pk3$/i.test(path)) {
+            continue; // packages are kept in cache storage, not saved with the file system
           }
 
           entries[path] = { 'timestamp': stat.mtime };
@@ -3184,7 +3186,7 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
                 return callback(null, { type: 'remote', db: db, entries: entries });
               }
 
-              entries[cursor.primaryKey] = { 'timestamp': cursor.key };
+              if (!(SYSC.packages && /\.pk3$/i.test(cursor.primaryKey))) entries[cursor.primaryKey] = { 'timestamp': cursor.key };
 
               cursor.continue();
             };
@@ -6281,15 +6283,18 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   					throw e;
   				}
   			})()
-  		},DownloadAsset:function (asset, onprogress, onload) {
+  		},AssetBase:function () {
+  			// only from within a call of the engine: what it puts on the engine's stack from a callback stays there, over whatever is waiting
   			var sv_dlURL = UTF8ToString(_Cvar_VariableString(
   				allocate(intArrayFromString('sv_dlURL'), 'i8', ALLOC_STACK)));
-  			var name = asset.replace(/^\//, ''); //.replace(/(.+\/|)(.+?)$/, '$1' + asset.checksum + '-$2');
-  			var url = (sv_dlURL.includes('://')
+  			return sv_dlURL.includes('://')
   				? sv_dlURL
   				: window
   					? (window.location.protocol + '//' + sv_dlURL)
-  					: ('https://' + sv_dlURL)) + '/' + name;
+  					: ('https://' + sv_dlURL);
+  		},DownloadAsset:function (asset, onprogress, onload, base) {
+  			var name = asset.replace(/^\//, ''); //.replace(/(.+\/|)(.+?)$/, '$1' + asset.checksum + '-$2');
+  			var url = (base || SYSC.AssetBase()) + '/' + name;
 
   			SYS.DoXHR(url, {
   				dataType: 'arraybuffer',
@@ -6325,6 +6330,54 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   					SYSC.Error('fatal', e.message);
   				}
   			}
+  		},
+  		// Packages are kept in the browser's cache storage and only those a level needs are loaded. The saved file system (IDBFS) is loaded into memory
+  		// whole at every start, so it keeps only the rest. Without cache storage (packages is null) the packages are saved with it as before.
+  		packages:null,
+  		OpenPackages:function (done) {
+  			Promise.resolve()
+  				.then(() => window.caches ? window.caches.open('emupedia-quake3-packages') : null)
+  				.catch(() => null)
+  				.then(cache => {
+  					SYSC.packages = cache
+  					done()
+  				})
+  		},PackageURL:function (base, asset) {
+  			return new URL(base + '/' + asset, window.location.href).href
+  		},KeptPackages:function () {
+  			return (SYSC.packages ? SYSC.packages.keys() : Promise.resolve([]))
+  				.then(requests => new Set(requests.map(request => request.url)))
+  				.catch(() => new Set())
+  		},ReadPackage:function (url, size) {
+  			// a copy that is not the size the index gives is fetched again, and written over
+  			if(!SYSC.packages) return Promise.resolve(null)
+  			return SYSC.packages.match(url)
+  				.then(kept => kept ? kept.arrayBuffer() : null)
+  				.then(data => data && data.byteLength === size ? data : null)
+  				.catch(() => null)
+  		},KeepPackage:function (url, data) {
+  			if(!SYSC.packages) return Promise.resolve()
+  			return SYSC.packages.put(url, new Response(data))
+  				.catch(e => console.warn('Not kept: ' + url + ': ' + e.message))
+  		},MovePackages:function (root, base, done) {
+  			// what an earlier version of this loader saved with the file system moves to cache storage, one package at a time
+  			if(!SYSC.packages) return done()
+  			IDBFS.getDB(root, (err, db) => {
+  				if(err) return done()
+  				var result = request => new Promise((resolve, reject) => {
+  					request.onsuccess = () => resolve(request.result)
+  					request.onerror = () => reject(request.error)
+  				})
+  				var files = mode => db.transaction([IDBFS.DB_STORE_NAME], mode).objectStore(IDBFS.DB_STORE_NAME)
+  				Promise.resolve()
+  					.then(() => result(files('readonly').getAllKeys()))
+  					.then(keys => keys.filter(key => /\.pk3$/i.test(key)).reduce((before, key) => before
+  						.then(() => result(files('readonly').get(key)))
+  						.then(entry => entry && entry.contents && SYSC.KeepPackage(SYSC.PackageURL(base, key.slice(root.length + 1)), entry.contents))
+  						.then(() => result(files('readwrite').delete(key))), Promise.resolve()))
+  					.catch(e => console.warn('Couldn\'t move the saved packages: ' + e.message))
+  					.then(done)
+  			})
   		}};function _Sys_BeginDownload() {
   		var cl_downloadName = UTF8ToString(_Cvar_VariableString(
   			allocate(intArrayFromString('cl_downloadName'), 'i8', ALLOC_STACK)))
@@ -6481,8 +6534,14 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   		}
 
   		var start = Date.now()
-  		// read from drive
-  		FS.syncfs(true, function (err) {
+  		var base = SYSC.AssetBase()
+  		var kept = new Set()
+  		// read from drive (the packages an earlier version saved there move out first, so that they are not read)
+  		var readDrive = loaded => SYSC.OpenPackages(() => SYSC.MovePackages(fs_basepath, base, () => SYSC.KeptPackages().then(urls => {
+  			kept = urls
+  			FS.syncfs(true, loaded)
+  		})))
+  		readDrive(function (err) {
   			if (err) {
   				SYSC.Print(err.message)
   				return SYSC.Error('fatal', err.message)
@@ -6519,6 +6578,7 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   				}
   				FS.writeFile(PATH.join(fs_basepath, fsMountPath, "index.json"), new Uint8Array(data), {
   					encoding: 'binary', flags: 'w', canOwn: true })
+  				var packageURL = file => SYSC.PackageURL(base, file)
   				var json = JSON.parse((new TextDecoder("utf-8")).decode(data))
   				// create virtual file entries for everything in the directory list
   				var keys = Object.keys(json)
@@ -6539,6 +6599,9 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   				if(clcState < 4 && menu.length) keys = menu;
   				// servers need some map and model info for hitboxes up front
   				if(mapname != '' && maps.length) keys = keys.concat(Object.keys(json).filter(k => k.includes(`maps\/${mapname}\/`)))
+  				// characters and videos downloaded before stay at hand (a player may have chosen one of those characters, or replay a video); no other level's packages do
+  				if(clcState < 4) keys = keys.concat(Object.keys(json).filter(k => /^pak4(46|50)\w*\.pk3$/.test(json[k].name)
+  					&& kept.has(packageURL(PATH.join(fsMountPath, json[k].name)))))
   				for(var i = 0; i < keys.length; i++) {
   					var file = json[keys[i]]
   					if(typeof file.size == 'undefined') { // create a directory
@@ -6563,7 +6626,7 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   						  || PATH.extname(file.name) === '.wasm'
   							|| PATH.extname(file.name) === '.qvm'
   							|| !sv_pure) {
-  							downloads.push(PATH.join(fsMountPath, file.name))
+  							if(!sizes[PATH.join(fsMountPath, file.name)]) downloads.push(PATH.join(fsMountPath, file.name))
   							sizes[PATH.join(fsMountPath, file.name)] = file.size
   						} else {
   							try {
@@ -6614,11 +6677,22 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   						else resolve({err: err, data: data})
   					}
   					try {
-  						SYSC.DownloadAsset(file, onprogress, done)
+  						// ?v=: a browser or a CDN that still holds the file's last version by its name would give that one
+  						SYSC.DownloadAsset(file + '?v=' + sizes[file], onprogress, done, base)
   					} catch (e) {
   						done(e)
   					}
   				})
+
+  				// a package the browser has kept is not downloaded; one that is downloaded is kept
+  				var obtain = (file, onprogress) => {
+  					if(PATH.extname(file) !== '.pk3') return download(file, onprogress, 3)
+  					return SYSC.ReadPackage(packageURL(file), sizes[file]).then(data => data
+  						? {data: data}
+  						: download(file, onprogress, 3).then(result => result.err
+  							? result
+  							: SYSC.KeepPackage(packageURL(file), result.data).then(() => result)))
+  				}
 
   				if(downloads.length === 0) {
   					SYS.LoadingDescription('')
@@ -6628,14 +6702,14 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   						totals[i] = 0
   						progresses[i] = 0
   						SYS.LoadingDescription(file)
-  						return download(file, (progress, total) => {
+  						return obtain(file, (progress, total) => {
   							// assume its somewhere around 10 MB per pak
   							totals[i] = Math.max(progress, total || 10*1024*1024)
   							progresses[i] = progress
   							SYS.LoadingProgress(
   								progresses.reduce((s, p) => s + p, 0),
   								totals.reduce((s, p) => s + p, 0))
-  						}, 3).then(result => {
+  						}).then(result => {
   							progresses[i] = result.data && result.data.byteLength || 0
   							SYS.LoadingProgress(
   								progresses.reduce((s, p) => s + p, 0),
@@ -6671,7 +6745,7 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   		    link.href = url
   		    document.getElementsByTagName('head')[0].appendChild(link)
   				*/
-  			})
+  			}, base)
   		})
   	}
 
