@@ -6039,7 +6039,8 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   				var err = null
   				var data = req.response
   				if (!(req.status >= 200 && req.status < 300 || req.status === 304)) {
-  					err = new Error('Couldn\'t load ' + url + '. Status: ' + req.statusCode)
+  					err = new Error('Couldn\'t load ' + url + '. Status: ' + req.status)
+  					err.status = req.status
   				} else {
   					// manually parse out a request expecting a JSON response
   					if (opts.dataType === 'json') {
@@ -6509,6 +6510,7 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
 
   			// TODO: remove this in favor of new remote FS code
   			var downloads = []
+  			var sizes = {}
   			SYSC.DownloadAsset(fsMountPath + '/index.json', SYS.LoadingProgress, (err, data) => {
   				if(err) {
   					SYS.LoadingDescription('')
@@ -6546,9 +6548,9 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   						//   because it will check ETag and replace files
   						// only download again if the file does not exist
   						try {
-  							var handle = FS.open(PATH.join(fs_basepath, fsMountPath, file.name), 'r')
-  							FS.close(handle)
-  							continue
+  							var stat = FS.stat(PATH.join(fs_basepath, fsMountPath, file.name))
+  							// a package that is not the size the index gives it is a broken copy: it is fetched again
+  							if(PATH.extname(file.name) !== '.pk3' || stat.size === file.size) continue
   						} catch (e) {
   							if (!(e instanceof FS.ErrnoError) || e.errno !== ERRNO_CODES.ENOENT) {
   								SYSC.Error('fatal', e.message)
@@ -6562,6 +6564,7 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   							|| PATH.extname(file.name) === '.qvm'
   							|| !sv_pure) {
   							downloads.push(PATH.join(fsMountPath, file.name))
+  							sizes[PATH.join(fsMountPath, file.name)] = file.size
   						} else {
   							try {
   								FS.writeFile(PATH.join(fs_basepath, fsMountPath, file.name), blankFile, {
@@ -6577,43 +6580,82 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
 
   				var totals = []
   				var progresses = []
+
+  				// The engine is told that a level exists by a 4-byte stand-in (it looks for the file before it asks for the data), and it reads a level without looking at its size. So while it goes on to
+  				// start a level, that level's stand-ins are not there: it reads the level of the package that arrived, or says that it cannot load it. The callback only flags the engine, which reads in its
+  				// next frames, so the stand-ins are put back (for a next try) after some frames of its main loop.
+  				var proceed = () => {
+  					var hidden = []
+  					if(mapname != '') {
+  						['.bsp', '.aas'].forEach(ext => {
+  							var standIn = PATH.join(fs_basepath, fsMountPath, '000000000000000placeholder.pk3dir/maps', mapname + ext)
+  							try {
+  								if(FS.stat(standIn).size === blankFile.length) {
+  									FS.unlink(standIn)
+  									hidden.push(standIn)
+  								}
+  							} catch (e) {}
+  						})
+  					}
+  					SYSC.ProxyCallback(cb)
+  					var frame = Browser.mainLoop.currentFrameNumber
+  					var restore = () => {
+  						if(Browser.mainLoop.currentFrameNumber - frame < 30) return setTimeout(restore, 100)
+  						hidden.forEach(standIn => FS.writeFile(standIn, blankFile, {encoding: 'binary', flags: 'w', canOwn: true}))
+  					}
+  					if(hidden.length) restore()
+  				}
+
+  				// a download that fails is tried again (unless the server does not have the file), and a package that does not arrive whole is not kept
+  				var download = (file, onprogress, tries) => new Promise(resolve => {
+  					var done = (err, data) => {
+  						if(!err && PATH.extname(file) === '.pk3' && data.byteLength !== sizes[file]) err = new Error('it arrived incomplete')
+  						if(err && err.status !== 404 && tries > 1) setTimeout(() => resolve(download(file, onprogress, tries - 1)), 1000)
+  						else resolve({err: err, data: data})
+  					}
+  					try {
+  						SYSC.DownloadAsset(file, onprogress, done)
+  					} catch (e) {
+  						done(e)
+  					}
+  				})
+
   				if(downloads.length === 0) {
   					SYS.LoadingDescription('')
-  					SYSC.ProxyCallback(cb)
+  					proceed()
   				} else {
-  					Promise.all(downloads.map((file, i) => new Promise(resolve => {
+  					Promise.all(downloads.map((file, i) => {
   						totals[i] = 0
   						progresses[i] = 0
   						SYS.LoadingDescription(file)
-  						try {
-  							SYSC.DownloadAsset(file, (progress, total) => {
-  								// assume its somewhere around 10 MB per pak
-  								totals[i] = Math.max(progress, total || 10*1024*1024)
-  								progresses[i] = progress
-  								SYS.LoadingProgress(
-  									progresses.reduce((s, p) => s + p, 0),
-  									totals.reduce((s, p) => s + p, 0))
-  							}, (err, data) => {
-  								progresses[i] = data.byteLength
-  								SYS.LoadingProgress(
-  									progresses.reduce((s, p) => s + p, 0),
-  									totals.reduce((s, p) => s + p, 0))
-  								if(err) return resolve(err)
-  								try {
-  									FS.writeFile(PATH.join(fs_basepath, file), new Uint8Array(data), {
-  										encoding: 'binary', flags: 'w', canOwn: true })
-  								} catch (e) {
-  									if (!(e instanceof FS.ErrnoError) || e.errno !== ERRNO_CODES.EEXIST) {
-  										SYSC.Error('fatal', e.message)
-  									}
+  						return download(file, (progress, total) => {
+  							// assume its somewhere around 10 MB per pak
+  							totals[i] = Math.max(progress, total || 10*1024*1024)
+  							progresses[i] = progress
+  							SYS.LoadingProgress(
+  								progresses.reduce((s, p) => s + p, 0),
+  								totals.reduce((s, p) => s + p, 0))
+  						}, 3).then(result => {
+  							progresses[i] = result.data && result.data.byteLength || 0
+  							SYS.LoadingProgress(
+  								progresses.reduce((s, p) => s + p, 0),
+  								totals.reduce((s, p) => s + p, 0))
+  							if(result.err) {
+  								SYSC.Print('Couldn\'t download ' + file + ': ' + result.err.message)
+  								return
+  							}
+  							try {
+  								FS.writeFile(PATH.join(fs_basepath, file), new Uint8Array(result.data), {
+  									encoding: 'binary', flags: 'w', canOwn: true })
+  							} catch (e) {
+  								if (!(e instanceof FS.ErrnoError) || e.errno !== ERRNO_CODES.EEXIST) {
+  									SYSC.Error('fatal', e.message)
   								}
-  								resolve(file)
-  							})
-  						} catch (e) {resolve(e)}
-  						// save to drive
-  					}))).then(() => {
+  							}
+  						})
+  					})).then(() => {
   						SYS.LoadingDescription('')
-  						FS.syncfs(false, () => SYSC.ProxyCallback(cb))
+  						FS.syncfs(false, proceed)
   					})
   				}
 
