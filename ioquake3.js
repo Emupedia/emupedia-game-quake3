@@ -6641,7 +6641,8 @@ function _emscripten_asm_const_iii(code, sigPtr, argbuf) {
   								progresses.reduce((s, p) => s + p, 0),
   								totals.reduce((s, p) => s + p, 0))
   							if(result.err) {
-  								SYSC.Print('Couldn\'t download ' + file + ': ' + result.err.message)
+  								// to the browser's console only: SYSC.Print puts its text on the engine's stack and leaves it there, over the name of the level that is waiting for these files
+  								console.warn('Couldn\'t download ' + file + ': ' + result.err.message)
   								return
   							}
   							try {
